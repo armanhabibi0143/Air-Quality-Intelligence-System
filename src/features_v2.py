@@ -1,4 +1,3 @@
-
 from pathlib import Path
 import pandas as pd
 import numpy as np
@@ -221,8 +220,8 @@ def create_station_features(group):
     group["year"] = group["date"].dt.year
     group["month"] = group["date"].dt.month
     group["day"] = group["date"].dt.day
-    group["day_of_week"] = group["date"].dt.dayofweek
-    group["day_of_year"] = group["date"].dt.dayofyear
+    group["day_of_week"] = group["date"].dt.day_of_week
+    group["day_of_year"] = group["date"].dt.day_of_year
 
     group["is_weekend"] = (
         group["day_of_week"] >= 5
@@ -401,13 +400,25 @@ def main():
         .tail(1)
     )
 
-    prediction = latest.dropna(
-        subset=feature_columns
-    ).copy()
-
+    # Keep latest observed PM2.5 for every station.
+    prediction = latest.copy()
+    prediction["model_ready"] = prediction[feature_columns].notna().all(axis=1)
+    prediction["missing_feature_count"] = prediction[feature_columns].isna().sum(axis=1)
+    prediction["prediction_method"] = np.where(
+        prediction["model_ready"],
+        "Model Eligible",
+        "Persistence Baseline"
+    )
     prediction = prediction[
-        ["date", "target_date"] + feature_columns
-    ]
+        ["date", "target_date"] + feature_columns + [
+            "model_ready", "missing_feature_count", "prediction_method"
+        ]
+    ].sort_values(["city", "station_id"])
+
+    print("\nPREDICTION COVERAGE BY CITY:")
+    print(prediction.groupby(["city", "prediction_method"]).size())
+    print("Model eligible stations:", int(prediction["model_ready"].sum()))
+    print("Baseline fallback stations:", int((~prediction["model_ready"]).sum()))
 
     # --------------------------------------
     # SAVE FILES
@@ -462,8 +473,8 @@ def main():
     print(f"Prediction records: {len(prediction)}")
 
     print(
-        "Stations excluded from prediction:",
-        len(latest) - len(prediction)
+        "Stations requiring baseline fallback:",
+        int((~prediction["model_ready"]).sum())
     )
 
     print(

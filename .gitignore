@@ -82,3 +82,8 @@ models/*.joblib
 .streamlit/secrets.toml
 
 logs/
+# Local development backups
+*.bak
+backups/
+*_backup.py
+collection_scripts.txt

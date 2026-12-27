@@ -24,8 +24,7 @@ MIN_COVERAGE = 75
 def main():
 
     if not INPUT_FILE.exists():
-        print("ERROR: Historical dataset not found.")
-        return
+        raise FileNotFoundError("Historical dataset not found.")
 
     print("Loading raw dataset...")
 
@@ -189,9 +188,7 @@ def main():
     )
 
     if df.empty:
-        print("ERROR: No valid records after cleaning.")
-        print("Check the data quality report.")
-        return
+        raise ValueError("No valid records after cleaning.")
 
     # Save cleaned sensor-level dataset
     df.to_csv(OUTPUT_FILE, index=False)
