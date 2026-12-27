@@ -541,7 +541,7 @@ Air Quality Intelligence System V2.0
 
 Data Science | Machine Learning | Data Analytics | MLOps
 
-GitHub: https://github.com/mohdaman0143
+GitHub: https://github.com/armanhabibi0143
 
 ## ⭐ Support
 
