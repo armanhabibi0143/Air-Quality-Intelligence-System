@@ -527,81 +527,133 @@ elif page == "Station Map":
 
 elif page == "PM2.5 Prediction":
 
-    st.title("🤖 Next-Day PM2.5 Prediction")
+    st.title("🤖 Hybrid Next-Day PM2.5 Prediction")
+    st.caption("Stored station forecasts | PM2.5 in µg/m³, not official AQI")
 
-    predictions = load_table("pm25_predictions")
-
-    predictions = predictions[
-        predictions["city"].isin(selected_cities)
-    ]
-
-    if predictions.empty:
-
-        st.warning("No predictions available.")
+    try:
+        predictions = load_table("pm25_predictions").copy()
+    except Exception:
+        st.error("Unable to load cloud predictions.")
         st.stop()
 
-    st.caption(
-        "Stored forecasts from the automated pipeline. "
-        "PM2.5 concentration is not the official AQI."
-    )
+    required = {
+        "station_id", "city", "prediction_date", "last_observed_date",
+        "last_observed_pm25", "predicted_pm25", "prediction_method",
+        "model_eligible", "training_overlap"
+    }
+    missing = required - set(predictions.columns)
+    if missing:
+        st.error("Missing hybrid columns: " + ", ".join(sorted(missing)))
+        st.stop()
 
+    predictions = predictions[predictions["city"].isin(selected_cities)].copy()
+    if predictions.empty:
+        st.warning("No predictions for the selected cities.")
+        st.stop()
+
+    today = pd.Timestamp.now(tz="Asia/Kolkata").normalize().tz_localize(None)
+    for col in ["prediction_date", "last_observed_date"]:
+        predictions[col] = pd.to_datetime(predictions[col], errors="coerce").dt.normalize()
+    for col in ["last_observed_pm25", "predicted_pm25", "optimized_prediction", "baseline_prediction"]:
+        if col in predictions:
+            predictions[col] = pd.to_numeric(predictions[col], errors="coerce")
+
+    def boolean_mask(series):
+        return series.astype("string").str.strip().str.lower().isin(["true", "1", "1.0", "t"])
+
+    eligible = boolean_mask(predictions["model_eligible"])
+    overlap = boolean_mask(predictions["training_overlap"])
+    predictions["model_eligible"] = eligible
+    predictions["current_data_age_days"] = (today - predictions["last_observed_date"]).dt.days
+    predictions["current_forecast_status"] = "Unknown Date"
+    predictions.loc[predictions["prediction_date"] < today, "current_forecast_status"] = "Historical Forecast"
+    predictions.loc[predictions["prediction_date"] == today, "current_forecast_status"] = "Today's Forecast"
+    predictions.loc[predictions["prediction_date"] > today, "current_forecast_status"] = "Future Forecast"
+    predictions.loc[overlap, "current_forecast_status"] = "Training-period Estimate"
+    fresh = predictions["current_forecast_status"].isin(["Today's Forecast", "Future Forecast"])
+    baseline = predictions["prediction_method"].eq("Persistence Baseline")
+    ml = predictions["prediction_method"].isin(["Original Model", "Optimized Model"])
+
+    st.subheader("Prediction Coverage")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Stations Covered", predictions["station_id"].nunique())
+    c2.metric("Cities Covered", predictions["city"].nunique())
+    c3.metric("Model Eligible", int(eligible.sum()))
+    c4.metric("Incomplete Model Features", int((~eligible).sum()))
     c1, c2, c3 = st.columns(3)
+    c1.metric("ML Predictions", int(ml.sum()))
+    c2.metric("Baseline Predictions", int(baseline.sum()))
+    c3.metric("Current Forecasts", int(fresh.sum()))
+    st.caption("Coverage includes historical and training-period estimates. Eligibility does not guarantee ML selection.")
+    if not fresh.any():
+        st.warning("No current forecasts for selected cities. Historical estimates remain available below.")
 
-    c1.metric(
-        "Average Last Observed PM2.5",
-        f"{predictions['last_observed_pm25'].mean():.2f}"
+    coverage = predictions.assign(
+        eligible_count=eligible.astype(int),
+        baseline_count=baseline.astype(int),
+        ml_count=ml.astype(int),
+        current_count=fresh.astype(int)
+    ).groupby("city", as_index=False).agg(
+        total_stations=("station_id", "nunique"),
+        model_eligible_stations=("eligible_count", "sum"),
+        baseline_stations=("baseline_count", "sum"),
+        ml_stations=("ml_count", "sum"),
+        current_forecasts=("current_count", "sum"),
+        latest_observation=("last_observed_date", "max")
     )
+    left, right = st.columns(2)
+    with left:
+        show_chart(px.bar(coverage, x="city", y="total_stations", color="city", title="City-wise Station Coverage"))
+    with right:
+        methods = predictions["prediction_method"].fillna("Unknown").value_counts().rename_axis("method").reset_index(name="records")
+        show_chart(px.pie(methods, names="method", values="records", hole=0.55, title="Actual Prediction Methods"))
+    st.dataframe(coverage, use_container_width=True, hide_index=True)
 
-    c2.metric(
-        "Average Predicted PM2.5",
-        f"{predictions['predicted_pm25'].mean():.2f}"
-    )
+    status_counts = predictions["current_forecast_status"].value_counts().rename_axis("status").reset_index(name="records")
+    show_chart(px.bar(status_counts, x="status", y="records", color="status", title="Forecast Freshness (India Time)"))
 
-    c3.metric(
-        "Prediction Records",
-        len(predictions)
-    )
-
-    summary = predictions.groupby(
-        ["city", "prediction_date"],
-        as_index=False
-    )[
-        ["last_observed_pm25", "predicted_pm25"]
-    ].mean()
-
-    summary["label"] = (
-        summary["city"].astype(str)
-        + " | "
-        + summary["prediction_date"].astype(str)
-    )
-
-    show_chart(
-        px.bar(
-            summary,
-            x="label",
-            y=[
-                "last_observed_pm25",
-                "predicted_pm25"
-            ],
-            barmode="group",
-            title="Observed vs Predicted PM2.5"
+    st.subheader("Explore Station Predictions")
+    f1, f2, f3 = st.columns(3)
+    with f1:
+        statuses = sorted(predictions["current_forecast_status"].unique())
+        selected_status = st.multiselect("Forecast Status", statuses, default=statuses)
+    with f2:
+        method_options = sorted(predictions["prediction_method"].dropna().unique())
+        selected_methods = st.multiselect("Prediction Method", method_options, default=method_options)
+    with f3:
+        station_search = st.text_input("Search Station ID")
+    fresh_only = st.checkbox("Show current forecasts only")
+    data = predictions[
+        predictions["current_forecast_status"].isin(selected_status)
+        & predictions["prediction_method"].isin(selected_methods)
+    ].copy()
+    if fresh_only:
+        data = data[data["current_forecast_status"].isin(["Today's Forecast", "Future Forecast"])]
+    if station_search.strip():
+        data = data[data["station_id"].astype(str).str.contains(station_search.strip(), case=False, regex=False)]
+    if data.empty:
+        st.info("No predictions match these filters.")
+    else:
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Mean Last Observed PM2.5", f"{data['last_observed_pm25'].mean():.2f}")
+        c2.metric("Mean Predicted PM2.5", f"{data['predicted_pm25'].mean():.2f}")
+        c3.metric("Filtered Records", len(data))
+        summary = data.groupby(["city", "prediction_date", "current_forecast_status"], as_index=False, dropna=False).agg(
+            total_stations=("station_id", "nunique"),
+            average_observed_pm25=("last_observed_pm25", "mean"),
+            average_predicted_pm25=("predicted_pm25", "mean")
         )
-    )
-
-    if "forecast_status" in predictions.columns:
-
-        st.subheader("Forecast Status")
-
-        st.dataframe(
-            predictions["forecast_status"]
-            .value_counts()
-            .rename("records")
-        )
-
-    st.dataframe(
-        predictions,
-        use_container_width=True
-    )
+        summary["label"] = summary["city"].astype(str) + " | " + summary["prediction_date"].dt.strftime("%Y-%m-%d").fillna("Unknown") + " | " + summary["current_forecast_status"]
+        show_chart(px.bar(summary, x="label", y=["average_observed_pm25", "average_predicted_pm25"], barmode="group", title="Last Observed vs Predicted PM2.5 (not forecast accuracy)", labels={"value": "PM2.5 (µg/m³)", "label": "City / Forecast Date / Status"}))
+        st.subheader("City-wise Prediction Summary")
+        st.dataframe(summary.drop(columns="label"), use_container_width=True, hide_index=True)
+        st.subheader("Station Prediction Records")
+        data = data.sort_values(["prediction_date", "city"], ascending=[False, True])
+        preferred = ["city", "station_id", "last_observed_date", "prediction_date", "current_forecast_status", "current_data_age_days", "last_observed_pm25", "predicted_pm25", "prediction_method", "model_eligible", "fallback_reason"]
+        columns = [c for c in preferred if c in data.columns]
+        columns += [c for c in data.columns if c not in columns]
+        st.dataframe(data[columns], use_container_width=True, hide_index=True)
+        st.download_button("Download Filtered Predictions (CSV)", data[columns].to_csv(index=False).encode("utf-8"), file_name="hybrid_pm25_predictions.csv", mime="text/csv")
 
 
 # ==========================================
@@ -817,6 +869,8 @@ elif page == "About Project":
     - Automated data pipeline
     - Model monitoring and data drift detection
     - REST API integration
+    - Hybrid PM2.5 prediction with persistence baseline fallback
+    - Dynamic forecast freshness and station coverage analytics
 
     ### Developer
 
